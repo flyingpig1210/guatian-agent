@@ -6,7 +6,7 @@ candidate_builder.py —— 把每天的词条汇总成“候选池”，并写�
 这个文件是干什么的：
     1) 用一个“池子”把跨天、跨快照、跨数据源的同一个词条合并成一条；
     2) 记录最高名次、在榜天数、快照出现次数、首次/末次出现时间；
-    3) 对每个词条做娱乐相关性初筛；
+    3) 对每个词条做娱乐相关性初筛（娱乐词/破圈人物 → 保留；软领域 → 够热才留；硬排除 → 剔除）；
     4) 输出：
          输出/候选池_YYYYMMDD.js   —— 给面板用 <script src> 引入（window.MELON_CANDIDATES）
          输出/候选池_YYYYMMDD.md   —— 给人看的表格版 + 运行摘要
@@ -20,10 +20,11 @@ import json
 import datetime as dt
 from pathlib import Path
 
-from entertainment_filter import classify_title
+from entertainment_filter import classify_title, passes_soft_threshold
 from hotsearch_parser import clean_title, normalize_key
 
-LEVEL_TEXT = {"hit": "词库命中", "unknown": "待人工判定", "excluded": "已剔除"}
+LEVEL_TEXT = {"hit": "词库命中", "unknown": "待人工判定", "excluded": "已剔除",
+              "domain": "软领域候选"}
 
 
 class CandidatePool:
@@ -323,8 +324,8 @@ def _write_md(path, meta, candidates, excluded, stats):
         ))
     out.append("")
     out.append("- 去重后总词条：**{}** 条".format(stats["total"]))
-    out.append("- 筛后候选：**{}** 条（词库命中 {} 条，待人工判定 {} 条）".format(
-        stats["kept"], stats["hit"], stats["unknown"]))
+    out.append("- 筛后候选：**{}** 条（词库命中 {} 条，软领域 {} 条，待人工判定 {} 条）".format(
+        stats["kept"], stats["hit"], stats["domain"], stats["unknown"]))
     out.append("- 被排除词剔除：**{}** 条（清单见文末，便于核对是否错杀）".format(stats["excluded"]))
     out.append("")
 
@@ -343,7 +344,9 @@ def _write_md(path, meta, candidates, excluded, stats):
     out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for index, item in enumerate(candidates, start=1):
         rank = "—" if item["maxRank"] is None else str(item["maxRank"])
-        level = LEVEL_TEXT[item["matchLevel"]] if item["matchLevel"] != "hit" else "词库命中"
+        level = LEVEL_TEXT[item["matchLevel"]]
+        if item["matchLevel"] == "domain" and item.get("domains"):
+            level = "软领域候选（{}）".format("、".join(item["domains"]))
         note = ""
         if item["approx"]:
             note = "（名次/次数为近似）"
@@ -385,7 +388,8 @@ def _write_md(path, meta, candidates, excluded, stats):
     if excluded:
         for item in excluded:
             out.append("- {}　（命中：{}）".format(
-                _md_cell(item["title"]), "、".join(item["excludedBy"]) or "—"))
+                _md_cell(item["title"]),
+                "、".join(item["excludedBy"]) or item.get("excludeReason", "—")))
     else:
         out.append("（本次没有被剔除的词条）")
     out.append("")
@@ -425,8 +429,8 @@ def _write_summary_txt(path, meta, stats):
     lines.extend([
         "",
         "去重后总词条：{}".format(stats["total"]),
-        "筛后候选：{}（词库命中 {}，待人工判定 {}）".format(
-            stats["kept"], stats["hit"], stats["unknown"]),
+        "筛后候选：{}（词库命中 {}，软领域 {}，待人工判定 {}）".format(
+            stats["kept"], stats["hit"], stats["domain"], stats["unknown"]),
         "被剔除：{}".format(stats["excluded"]),
         "",
         "备注：",
@@ -459,16 +463,27 @@ def build_outputs(pool, lexicon, meta, out_dir, date_tag, only_hit=False):
         record["level"] = verdict["level"]
         record["matched"] = verdict["matched"]
         record["excludedBy"] = verdict["excluded_by"]
+        record["domains"] = verdict.get("soft_domain", [])
+        # 软领域（体育/财经/科技/社科）不再直接剔除，但要够热才留下；
+        # 不够热的仍按“已剔除”处理，并写清原因，方便核对有没有错杀。
+        if verdict["level"] == "domain" and not passes_soft_threshold(record, lexicon):
+            record["excludeReason"] = "软领域（{}）但热度不足：最高名次 {}、在榜 {} 天".format(
+                "、".join(record["domains"]) or "—",
+                record["maxRank"] if record["maxRank"] is not None else "—",
+                record["days"])
+            excluded.append(record)
+            continue
         if verdict["level"] == "excluded":
+            record["excludeReason"] = "命中硬排除词（时政/灾害/种族宗教等）"
             excluded.append(record)
         else:
             if only_hit and verdict["level"] != "hit":
                 continue
             kept.append(record)
 
-    # 候选排序：词库命中的排前面，然后按最高名次
+    # 候选排序：词库命中的排前面，其次软领域，再待人工判定，然后按最高名次
     kept.sort(key=lambda r: (
-        {"hit": 0, "unknown": 1}.get(r["level"], 2),
+        {"hit": 0, "domain": 1}.get(r["level"], 2),
         r["maxRank"] is None,
         r["maxRank"] if r["maxRank"] is not None else 999,
         -r["days"],
@@ -480,6 +495,7 @@ def build_outputs(pool, lexicon, meta, out_dir, date_tag, only_hit=False):
         "total": len(records),
         "kept": len(kept),
         "hit": sum(1 for r in kept if r["level"] == "hit"),
+        "domain": sum(1 for r in kept if r["level"] == "domain"),
         "unknown": sum(1 for r in kept if r["level"] == "unknown"),
         "excluded": len(excluded),
         "files": [],
@@ -501,6 +517,7 @@ def build_outputs(pool, lexicon, meta, out_dir, date_tag, only_hit=False):
             "matchLevel": record["level"],
             "matchedTerms": record["matched"],
             "excludedBy": record["excludedBy"],
+            "domains": record.get("domains", []),
             "hotMax": record["hotMax"],
             "rankHistory": record["rankHistory"],
             "approx": record["approx"],

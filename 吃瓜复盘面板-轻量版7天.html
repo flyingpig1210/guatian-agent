@@ -378,6 +378,23 @@ body{
     <p class="count-hint" id="countHint"></p>
 
   <!-- ===== 卡片 ===== -->
+  <style>
+    .week-sum{max-width:1180px;margin:0 auto 18px;padding:15px 19px;border-radius:12px;
+      display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+    .week-sum b{font-size:17.5px}
+    .week-sum span{font-size:13px;color:var(--ink-3)}
+    .week-sum.has{background:#FFF5F8;border:1px solid rgba(244,151,166,.45)}
+    .week-sum.has b{color:var(--pink-ink)}
+    .week-sum.none{background:#FBF7F9;border:1px dashed rgba(184,169,181,.65)}
+    .week-sum.none b{color:var(--ink)}
+    .sec-head{grid-column:1/-1;margin:12px 0 0;padding:9px 15px;border-radius:10px;
+      background:#fff;border:1px solid rgba(0,0,0,.05)}
+    .sec-head b{font-size:15.5px;color:var(--ink);margin-right:10px}
+    .sec-head span{font-size:12.5px;color:var(--ink-3)}
+    .sec-head.new{border-left:4px solid var(--pink)}
+    .sec-head.ongoing{border-left:4px solid #C9BCC6}
+  </style>
+  <div id="weekSummary"></div>
   <main class="grid" id="grid"></main>
 
   <!-- ===== 图表 ===== -->
@@ -400,6 +417,51 @@ body{
       <div class="chart" id="chartDur"></div>
     </div>
   </div>
+
+  <!-- ===== 一夜爆红观察 ===== -->
+  <style>
+    .watch-sec{margin:0 auto 28px;max-width:1180px;padding:26px 28px;border-radius:18px;
+      background:linear-gradient(135deg,#FFF5F8 0%,#FFFFFF 55%,#FFF9F6 100%);
+      border:1px solid rgba(244,151,166,.45);box-shadow:0 8px 26px rgba(217,104,128,.10)}
+    .watch-sec h3{margin:0 0 8px;font-size:22px;color:var(--ink);letter-spacing:.5px}
+    .watch-sec h3 .em{color:var(--pink-ink)}
+    .watch-sec>.lead{margin:0 0 20px;font-size:13.5px;color:var(--ink-2);line-height:1.75}
+    .watch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:15px}
+    .watch-item{padding:16px 18px;border-radius:13px;background:#fff;
+      border:1px solid rgba(244,151,166,.35);border-left:4px solid var(--pink);
+      box-shadow:0 2px 8px rgba(217,104,128,.05);transition:transform .15s ease,box-shadow .15s ease}
+    .watch-item:hover{transform:translateY(-2px);box-shadow:0 8px 18px rgba(217,104,128,.13)}
+    .w-top{display:flex;align-items:center;gap:9px;margin-bottom:9px;flex-wrap:wrap}
+    .w-top b{font-size:15.5px;color:var(--ink)}
+    .w-tag{font-size:11px;padding:2.5px 9px;border-radius:999px;background:var(--pink-soft);color:var(--pink-ink)}
+    .w-what{margin:0 0 9px;font-size:13.5px;color:var(--ink);line-height:1.7}
+    .w-why{margin:0 0 10px;font-size:12.5px;color:var(--ink-3);line-height:1.65}
+    .w-why i{font-style:normal;color:var(--pink-ink);margin-right:5px;font-weight:600}
+    .w-meta{font-size:11.5px;color:var(--ink-3);padding-top:9px;border-top:1px dashed rgba(244,151,166,.35)}
+    @media(max-width:680px){.watch-sec{padding:20px 16px;border-radius:14px}.watch-sec h3{font-size:19px}
+      .watch-list{grid-template-columns:1fr}}
+  </style>
+  <section class="watch-sec" id="watchSec" style="display:none">
+    <h3>瓜还没熟，但<span class="em">开花了</span></h3>
+    <p class="lead">这些热点只上过 1–2 天榜，还没长成一件完整的事。但它们已经冒头了——先记一笔，下一周说不定就得追。</p>
+    <div class="watch-list" id="watchList"></div>
+  </section>
+  <script>
+  document.addEventListener('DOMContentLoaded', function(){
+    var box = document.getElementById('watchList');
+    if(!box || typeof WATCH === 'undefined' || !WATCH.length) return;
+    box.innerHTML = WATCH.map(function(w){
+      var d = w.dates.map(function(x){ return x.slice(5).replace('-','.'); }).join('、');
+      return '<article class="watch-item">'
+        + '<div class="w-top"><b>' + w.n + '</b><span class="w-tag">' + (w.kind||'待观察') + '</span></div>'
+        + '<p class="w-what">' + w.what + '</p>'
+        + '<p class="w-why"><i>为什么值得看一眼</i>' + w.why + '</p>'
+        + '<div class="w-meta">最高第' + w.rank + '位 · ' + d + ' · 在榜 ' + w.days + ' 天</div>'
+        + '</article>';
+    }).join('');
+    document.getElementById('watchSec').style.display = '';
+  });
+  </script>
 
   <!-- ===== 伦理守则 ===== -->
   <section class="ethics">
@@ -510,7 +572,29 @@ const grid = document.getElementById("grid");
 const countHint = document.getElementById("countHint");
 function render(list){
   grid.innerHTML = "";
-  list.forEach(g=>{
+  const W0 = addDaysIso(DATA_END, -6);
+  const isNew = g => g.start >= W0;
+  const nNew = list.filter(isNew).length, nOn = list.length - nNew;
+  const sum = document.getElementById("weekSummary");
+  if(sum){
+    sum.className = "week-sum " + (nNew ? "has" : "none");
+    sum.innerHTML = nNew
+      ? '<b>本周新瓜 ' + nNew + ' 颗</b><span>另有 ' + nOn + ' 颗老瓜仍在持续发酵</span>'
+      : '<b>本周没有新瓜</b><span>这 7 天没有新事件冒头，下面 ' + nOn + ' 颗是仍在发酵的老瓜</span>';
+  }
+  const sorted = list.slice().sort((a,b)=> (isNew(b)?1:0) - (isNew(a)?1:0));
+  let lastSec = null;
+  sorted.forEach(g=>{
+    const sec = isNew(g) ? "new" : "ongoing";
+    if(sec !== lastSec){
+      lastSec = sec;
+      const hd = document.createElement("div");
+      hd.className = "sec-head " + sec;
+      hd.innerHTML = sec === "new"
+        ? '<b>本周新瓜</b><span>这周第一次出现的事件</span>'
+        : '<b>持续发酵</b><span>老瓜本周有新进展，展开时间线可看细节</span>';
+      grid.appendChild(hd);
+    }
     const el = document.createElement("article");
     el.className = "card";
     el.id = "card-"+g.id;

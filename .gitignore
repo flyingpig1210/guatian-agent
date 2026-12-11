@@ -9,6 +9,7 @@ __pycache__/
 # 编辑备份（本地留档，不进仓库）
 *_备份_*
 *_备份*
+index_backup_*.html
 
 # 临时文件
 *.tmp

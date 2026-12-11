@@ -35,12 +35,12 @@ import json
 import re
 from pathlib import Path
 
-from entertainment_filter import classify_title
+from entertainment_filter import classify_title, passes_soft_threshold
 
-# 词库里可以用来聚类的分组：明星、作品节目、经纪/制作机构。
+# 词库里可以用来聚类的分组：明星、作品节目、经纪/制作机构、破圈人物（科技/财经/AI 名人）。
 # 注意：平台与机构里很多是“腾讯视频/微博”这种泛平台，会被 cluster_rules.json 的
 # “泛平台黑名单”挡掉，避免把不相关词条并成一簇。
-ENTITY_GROUPS = ("明星艺人", "影视综艺作品", "平台与机构")
+ENTITY_GROUPS = ("明星艺人", "影视综艺作品", "平台与机构", "破圈人物")
 
 RANK_NONE = "—"
 
@@ -97,6 +97,13 @@ def load_rules(path):
         "require_conflict": bool(report_raw.get("要求冲突信号", True)),
         "conflict_words": list(report_raw.get("冲突信号词", [])),
         "promo_words": list(report_raw.get("宣传信号词", [])),
+        # 2026-12-11 用户新增：正面词条和宣传词条一样，不参与簇名次计算
+        "positive_words": list(report_raw.get("正面信号词", [])),
+        "rank_skip_promo_positive": bool(report_raw.get("名次不计标_宣传正面", True)),
+        # 2026-12-11 用户新增：同一档综艺/剧集一周只占一格
+        "work_merge": bool(report_raw.get("同一作品只占一格", True)),
+        # 大型活动/颁奖礼不参与归并（会把半个内娱的明星事件揉成一坨）
+        "work_merge_skip": list(report_raw.get("归并排除的作品", [])),
     }
     return {
         "blocklist": set(data.get("泛平台黑名单", [])),
@@ -314,6 +321,19 @@ def build_clusters(records, lexicon, rules):
     # 只要当日最高名次进这个数字，也放行交人工判定。
     heat_single_rank = heat_cfg.get("单日通道_最低名次", 5)
 
+    # 先给每条词条打两个标记：是不是“宣传词条”、是不是“正面词条”。
+    # 用户 2026-12-11 决定：这两类词条不参与簇的“最高名次”计算，
+    # 否则一条“人民日报点名”或“造型绝美”就会把整簇名次抬到很靠前，掩盖真正的争议点。
+    promo_words = report["promo_words"]
+    positive_words = report.get("positive_words", [])
+    skip_rank_flags = report.get("rank_skip_promo_positive", True)
+    title_flags = {}
+    for record in records:
+        title = record["title"]
+        is_promo = any(word and word in title for word in promo_words)
+        is_positive = any(word and word in title for word in positive_words)
+        title_flags[record["key"]] = (is_promo, is_positive)
+
     # 第一步：每条词条先找实体。这里**不做跨实体合并**——一条标题就算同时出现
     # “文吉儿、王子璇、杨幂”三个人，也只归到它的“主实体”名下。
     # 原因（实测踩过坑）：只要一做“同一标题里出现就合并”，就会出现链式合并——
@@ -347,13 +367,56 @@ def build_clusters(records, lexicon, rules):
             no_entity.append(record)
             continue
         root = primary[0]
-        groups.setdefault(root, {"entities": [], "members": []})
+        # root 才是这一簇的主实体，单独存一份：它不一定等于 entities[0]。
+        # 例：“后会友期”簇的第一条词条标题是“白小纯…后会友期…”，实体顺序是白小纯在前，
+        # 如果不单独存 root，簇的代表名会错成“白小纯”，后面的同作品归并就认不出来。
+        groups.setdefault(root, {"root": root, "entities": [], "members": []})
         group = groups[root]
         group["members"].append(record)
         for name, source in entities:
             item = {"name": name, "source": source}
             if item not in group["entities"]:
                 group["entities"].append(item)
+
+    # ---- 同作品归并（2026-12-11 用户规则：同一档综艺/剧集一周只占一格）----
+    # 场景：一档综艺同时带出“节目名”“嘉宾A”“嘉宾B”好几个簇，把一周的瓜位全占了。
+    # 做法：如果某作品簇的标题里出现过某位明星，而这位明星自己又单独成簇，
+    #       说明这个明星簇大概率就是这档节目的事，并进作品簇，只占一格。
+    # 保守条件：只合并“被唯一一个作品认领”的明星簇；被两个作品同时认领＝有歧义，不合并，交人工。
+    merge_records = []
+    if report.get("work_merge"):
+        name_group = {}
+        for term, group in lexicon["include_terms"]:
+            name_group.setdefault(term, group)
+        work_roots = [root for root in groups
+                      if name_group.get(root) == "影视综艺作品"
+                      and root not in set(report.get("work_merge_skip", []))]
+        claims = {}
+        for wroot in work_roots:
+            for ent in groups[wroot]["entities"]:
+                if name_group.get(ent["name"]) == "明星艺人":
+                    claims.setdefault(ent["name"], set()).add(wroot)
+        for root in list(groups.keys()):
+            if root in work_roots:
+                continue
+            if name_group.get(root) != "明星艺人":
+                continue
+            owners = claims.get(root, set())
+            if len(owners) != 1:
+                continue
+            wroot = next(iter(owners))
+            moved = groups.pop(root)
+            groups[wroot]["members"].extend(moved["members"])
+            for ent in moved["entities"]:
+                if ent not in groups[wroot]["entities"]:
+                    groups[wroot]["entities"].append(ent)
+            moved_ranks = [m["maxRank"] for m in moved["members"] if m["maxRank"] is not None]
+            merge_records.append({
+                "work": wroot,
+                "absorbed": root,
+                "titles": len(moved["members"]),
+                "bestRank": min(moved_ranks) if moved_ranks else None,
+            })
 
     clusters = []
     for group in groups.values():
@@ -365,8 +428,23 @@ def build_clusters(records, lexicon, rules):
             -r["appearances"],
             r["title"],
         ))
-        ranks = [m["maxRank"] for m in members if m["maxRank"] is not None]
+        # 名次计算（2026-12-11）：宣传词条、正面词条不参与，避免正面新闻把整簇名次抬高。
+        # 如果整簇都是宣传/正面词条，就回退用全部成员算，否则名次变空会把整簇误剔。
+        rank_members = members
+        if skip_rank_flags:
+            signal_members = []
+            for member in members:
+                is_promo, is_positive = title_flags.get(member["key"], (False, False))
+                if not is_promo and not is_positive:
+                    signal_members.append(member)
+            if signal_members:
+                rank_members = signal_members
+        ranks = [m["maxRank"] for m in rank_members if m["maxRank"] is not None]
         max_rank = min(ranks) if ranks else None
+        all_ranks = [m["maxRank"] for m in members if m["maxRank"] is not None]
+        max_rank_all = min(all_ranks) if all_ranks else None
+        # 这一簇涉及哪些“软领域”（体育/财经/科技/社科），供报告标注
+        domains = sorted({d for m in members for d in (m.get("domains") or [])})
         dates = sorted({d for m in members for d in m.get("dates", [])})
         first = min(m["firstSeen"] for m in members)
         last = max(m["lastSeen"] for m in members)
@@ -476,10 +554,17 @@ def build_clusters(records, lexicon, rules):
         heat_single_ok = (max_rank is not None) and (max_rank <= heat_single_rank)
 
         clusters.append({
-            "root": group["entities"][0]["name"] if group["entities"] else "",
+            "root": group["root"],
             "entities": group["entities"],
             "members": members,
             "maxRank": max_rank,
+            # 含宣传/正面词条的全部名次，只作参考展示，不参与分档
+            "maxRankAll": max_rank_all,
+            "domains": domains,
+            "promoTitles": sum(1 for m in members
+                               if title_flags.get(m["key"], (False, False))[0]),
+            "positiveTitles": sum(1 for m in members
+                                  if title_flags.get(m["key"], (False, False))[1]),
             "days": days,
             "dates": dates,
             "firstSeen": first,
@@ -512,8 +597,10 @@ def build_clusters(records, lexicon, rules):
     ))
 
     # 没抽到实体的散装词条：名次≤10 的放附录，方便人工抽查（不参与分档）
+    # 软领域词条（体育/财经/科技）没抽到实体时，只保留名次 ≤5 的，避免一堆比分、股价塞满附录。
     orphans = [r for r in no_entity
-               if r["maxRank"] is not None and r["maxRank"] <= 10]
+               if r["maxRank"] is not None and r["maxRank"] <= 10
+               and not (r.get("level") == "domain" and r["maxRank"] > 5)]
 
     # 落选理由摘要：按原因归类计数，避免“看起来像漏抓”
     reject_summary = {}
@@ -544,8 +631,11 @@ def build_clusters(records, lexicon, rules):
         "heatBlockedReportable": [c for c in clusters
                                   if c["bucket"] != "rejected" and not c["heatPass"]],
         "rejectSummary": sorted(reject_summary.items(), key=lambda kv: -kv[1]),
+        # 同作品归并：被并进作品簇的明星簇数量（2026-12-11 新增）
+        "mergedWorks": len(merge_records),
     }
-    return {"clusters": clusters, "orphans": orphans, "stats": stats}
+    return {"clusters": clusters, "orphans": orphans, "stats": stats,
+            "merges": merge_records}
 
 
 def _md_cell(value):
@@ -580,6 +670,10 @@ def _write_js(path, meta, clusters):
             "rejectReason": cluster["rejectReason"],
             "entities": [e["name"] for e in cluster["entities"]],
             "maxRank": cluster["maxRank"],
+            "maxRankAll": cluster.get("maxRankAll"),
+            "domains": cluster.get("domains", []),
+            "promoTitles": cluster.get("promoTitles", 0),
+            "positiveTitles": cluster.get("positiveTitles", 0),
             "days": cluster["days"],
             "dates": cluster["dates"],
             "titleCount": cluster["titleCount"],
@@ -685,6 +779,18 @@ def _write_md(path, meta, clusters, orphans, stats):
     lines.append("- **剧集破圈判据（2026-11-08 新增，见 cluster_rules.json）**："
                  "只用于电视剧/剧集类话题，不适用塌房/对撕/恋情等人物瓜；四项（多日进前10、单日多条且跨天、"
                  "二创衍生、量级可核实）须全中才算破圈，人工判定，本报告不自动套用。")
+    soft_th = stats.get("softThreshold") or {}
+    lines.append("- **软领域不再一刀切剔除（2026-12-11 新增）**：体育 / 财经 / 科技数码 / 社科言论"
+                 "也会冒出传播很广的“广义瓜”，所以改为“命中后先留作候选，热度够才算数”："
+                 "最高名次 ≤ {} 或 在榜 ≥ {} 天才保留。时政、军事、灾害、种族宗教仍硬剔除；"
+                 "完整词表在 lexicon_娱乐词库.json 的“软领域词”里。".format(
+                     soft_th.get("进榜名次", 10), soft_th.get("在榜天数", 2)))
+    lines.append("- **名次口径（2026-12-11 新增）**：算“最高名次”时，宣传词条（播出/名单/收视/红毯…）"
+                 "和正面词条（喜讯/获奖/夺冠/好评…）不参与，避免正面新闻把整簇名次抬高；"
+                 "若整簇都是这两类，回退用全部词条算。")
+    lines.append("- **同作品只占一格（2026-12-11 新增）**：同一档综艺/剧集的多个簇，一周只占一格；"
+                 "本次把 {} 个明星簇并进了作品簇，明细见“八·补、同作品归并记录”。".format(
+                     stats.get("mergedWorks", 0)))
     lines.append("")
 
     # 落选理由摘要：让用户一眼看到“为什么剩下的不够格”，避免看起来像漏抓
@@ -738,11 +844,11 @@ def _write_md(path, meta, clusters, orphans, stats):
             lines.append(empty_text)
             lines.append("")
             return
-        lines.append("| # | 簇（代表实体）| 涉及实体 | 词条串长度 | 最高名次 | 进前10 | 在榜天数 | 类型标签 | 红线 / 提示 | 判定依据 |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| # | 簇（代表实体）| 涉及实体 | 词条串长度 | 最高名次 | 进前10 | 在榜天数 | 类型标签 | 领域 | 红线 / 提示 | 判定依据 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for index, cluster in enumerate(items, start=1):
             names = "、".join(e["name"] for e in cluster["entities"])
-            lines.append("| {} | {} | {} 个（{}）| {} 条 | {} | {} | {} 天 | {} | {} | {} |".format(
+            lines.append("| {} | {} | {} 个（{}）| {} 条 | {} | {} | {} 天 | {} | {} | {} | {} |".format(
                 index,
                 _md_cell(cluster["root"]),
                 cluster["entityCount"], _md_cell(names),
@@ -751,6 +857,7 @@ def _write_md(path, meta, clusters, orphans, stats):
                 "是" if cluster["heatTop10"] else "否",
                 cluster["days"],
                 _md_cell(cluster["typeTag"]),
+                _md_cell("、".join(cluster.get("domains") or []) or "—"),
                 _md_cell(marks(cluster)),
                 _md_cell(cluster["reason"])))
         lines.append("")
@@ -953,8 +1060,11 @@ def _write_md(path, meta, clusters, orphans, stats):
         lines.append("### 主档 {}. {}（{}）".format(index, cluster["root"], cluster["typeTag"]))
         lines.append("")
         lines.append("- 涉及实体 {} 个：{}".format(cluster["entityCount"], names))
-        lines.append("- 词条串长度：{} 条；最高名次 {}；跨 {} 天（{}）".format(
-            cluster["titleCount"], _rank_text(cluster["maxRank"]),
+        rank_note = ""
+        if cluster.get("maxRankAll") is not None and cluster.get("maxRankAll") != cluster["maxRank"]:
+            rank_note = "（含宣传/正面词条时是 {}）".format(_rank_text(cluster.get("maxRankAll")))
+        lines.append("- 词条串长度：{} 条；最高名次 {}{}；跨 {} 天（{}）".format(
+            cluster["titleCount"], _rank_text(cluster["maxRank"]), rank_note,
             cluster["days"], "、".join(cluster["dates"])))
         lines.append("- 首次 {}；末次 {}".format(cluster["firstSeen"], cluster["lastSeen"]))
         lines.append("- 判入主档的依据：{}".format(cluster["reason"]))
@@ -968,6 +1078,26 @@ def _write_md(path, meta, clusters, orphans, stats):
                              member["title"], _rank_text(member["maxRank"]),
                              _record_time(member), member["appearances"],
                              _rank_history_text(member), member["url"]))
+        lines.append("")
+
+    # ---------------- 同作品归并记录 ----------------
+    merges = stats.get("merges") or []
+    lines.append("## 八·补、同作品归并记录（同一档综艺/剧集一周只占一格）")
+    lines.append("")
+    lines.append("> 2026-12-11 用户规则：同一档综艺/剧集的多个簇，一周只占一格，把位置让给别的瓜。")
+    lines.append("> 下表的明星簇已并进对应作品簇，不再单独占一个瓜位。若发现并错了，"
+                 "把 cluster_rules.json 里的“同一作品只占一格”改成 false 即可关闭。")
+    lines.append("")
+    if not merges:
+        lines.append("（本次没有触发归并）")
+        lines.append("")
+    else:
+        lines.append("| 作品簇 | 并入的明星簇 | 并入词条数 | 该明星簇原最高名次 |")
+        lines.append("| --- | --- | --- | --- |")
+        for item in merges:
+            lines.append("| {} | {} | {} 条 | {} |".format(
+                _md_cell(item["work"]), _md_cell(item["absorbed"]),
+                item["titles"], _rank_text(item["bestRank"])))
         lines.append("")
 
     # ---------------- 已知局限 ----------------
@@ -1001,12 +1131,19 @@ def build_cluster_outputs(pool, lexicon, meta, out_dir, date_tag, rules_path):
         verdict = classify_title(record["title"], lexicon)
         if verdict["level"] == "excluded":
             continue
+        # 软领域（体育/财经/科技/社科）要够热才参与聚类，口径与第一阶段一致
+        if verdict["level"] == "domain" and not passes_soft_threshold(record, lexicon):
+            continue
         item = dict(record)
         item["level"] = verdict["level"]
+        item["domains"] = verdict.get("soft_domain", [])
         candidates.append(item)
 
     built = build_clusters(candidates, lexicon, rules)
     stats = built["stats"]
+    # 把“同作品归并记录”和“软领域门槛”塞进 stats，写报告时直接取用（不改函数签名）
+    stats["merges"] = built.get("merges", [])
+    stats["softThreshold"] = lexicon.get("soft_threshold", {})
     stats["files"] = []
 
     cluster_meta = {
@@ -1029,6 +1166,9 @@ def build_cluster_outputs(pool, lexicon, meta, out_dir, date_tag, rules_path):
             "“一锤定音（单日但名次≤3 可进次档）”这条缝已按用户要求取消：一锤子砸完后续无词条＝无热度无二次传播，不算瓜。",
             "“实锤”已从门槛删除（不做来源 A/B/C 分级）；每簇仍保留“证据出处/原链接”，仅作资料展示，不参与判定。",
             "纯宣传词条（播出/名单/收视/票房/开播/定档/预约/造型/大会/座位…）单独归“资讯宣传区”，不进主档。",
+            "2026-12-11 新增：体育/财经/科技数码/社科言论改为“软领域”——不直接剔除，够热（进前 10 或在榜 ≥2 天）才算候选；时政/军事/灾害/种族宗教仍硬剔除。",
+            "2026-12-11 新增：计算簇名次时，宣传词条与正面词条不参与，避免正面新闻抬高整簇名次。",
+            "2026-12-11 新增：同一档综艺/剧集的多个簇，一周只占一格（明星簇并入作品簇），明细见“八·补”。",
             "四条伦理红线（灾难事故/未成年人/真实痛苦/无价值谣言）只打标不删除；命中且原本够主档的会降级到次档并标注“红线复核”。",
             "旧的性质类排除（骚扰/偷拍/声明辟谣）已全部作废——真正的淘汰理由是“不够火”，不是“性质不宜”。",
             "聚类只按明确实体（词库人名/节目/作品/机构 + X说/X回应/X官宣 等句式），不同实体之间不做合并；一颗瓜可能被拆成节目一簇、主演各一簇。",
